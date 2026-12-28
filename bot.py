@@ -1,262 +1,310 @@
 # -*- coding: utf-8 -*-
-# Генератор номеров РФ — бот + веб-сервер. Только стандартная библиотека Python.
-import json, os, sys, time, hmac, hashlib, threading, traceback
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import urllib.request, urllib.parse
+# «Генератор номеров: Телефоны» — Telegram-бот + мини-приложение (Web App)
+# Бот раздаёт HTML-игру по кнопке и дублирует команды в чате.
+import asyncio, json, os, random, re
+from datetime import date
+from pathlib import Path
 
-BASE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.path.join(BASE, 'data')
-STATIC = os.path.join(BASE, 'static')
-os.makedirs(DATA, exist_ok=True)
+from aiohttp import web
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, Message, WebAppInfo
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+from dotenv import load_dotenv
 
-def log(msg):
-    print(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + str(msg), flush=True)
+load_dotenv()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "ВСТАВЬ_СЮДА_ТОКЕН")
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://ВАШ_ДОМЕН/")  # HTTPS обязателен!
+PORT = int(os.environ.get("PORT", "8080"))
+DB_FILE = Path("game_db.json")
 
-def crash(err):
-    try:
-        with open(os.path.join(DATA, 'crash.log'), 'a', encoding='utf-8') as f:
-            f.write(time.strftime('%Y-%m-%d %H:%M:%S') + ' ' + err + '\n')
-    except Exception:
-        pass
+SPIN_COST = 250
+DAILY_BONUS = 300
+START_COINS = 1500
 
-def load_env():
-    env = {}
-    p = os.path.join(BASE, '.env')
-    try:
-        if os.path.exists(p):
-            with open(p, encoding='utf-8') as f:
-                for ln in f:
-                    ln = ln.strip()
-                    if ln and not ln.startswith('#') and '=' in ln:
-                        k, v = ln.split('=', 1)
-                        env[k.strip()] = v.strip()
-    except Exception:
-        pass
-    for k in ('BOT_TOKEN', 'WEBAPP_URL', 'PORT'):
-        if k in os.environ:
-            env[k] = os.environ[k]
-    return env
+CODES = [f"{n:03d}" for n in range(900, 1000)]
+GOLD_CODES = {"900", "909", "916", "925", "926", "937", "962", "911", "921", "985", "987", "999"}
+CITY_CODES = ["495", "499", "812", "383", "343", "861", "843", "863", "381"]
+GOLD_TRIPLE = {"777", "999", "888"}
+OK_TRIPLE = {"111", "222", "333", "444", "555", "666", "000"}
+RARITY = [(4000, "🟡 Легендарный"), (1500, "🟣 Эпический"),
+          (600, "🔵 Редкий"), (250, "🟢 Необычный"), (0, "⚪ Обычный")]
 
-ENV = load_env()
-TOKEN = ENV.get('BOT_TOKEN', '').strip()
-WEBAPP_URL = ENV.get('WEBAPP_URL', '').strip()
-try:
-    PORT = int(ENV.get('PORT') or 3000)
-except Exception:
-    PORT = 3000
+# ---------- база ----------
+def load_db():
+    if DB_FILE.exists():
+        return json.loads(DB_FILE.read_text(encoding="utf-8"))
+    return {}
 
-USERS_FILE = os.path.join(DATA, 'users.json')
-LOCK = threading.Lock()
+def save_db(db):
+    DB_FILE.write_text(json.dumps(db, ensure_ascii=False, indent=1), encoding="utf-8")
 
-def load_users():
-    try:
-        with open(USERS_FILE, encoding='utf-8') as f:
-            return json.load(f)
-    except Exception:
-        return {}
+def get_user(db, uid):
+    return db.setdefault(str(uid), {
+        "coins": START_COINS, "collection": [], "last_daily": "", "rolls": 0})
 
-def save_users(u):
-    tmp = USERS_FILE + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(u, f, ensure_ascii=False)
-    os.replace(tmp, USERS_FILE)
+# ---------- генерация и оценка ----------
+def fmt(code, rest):
+    return f"+7 ({code}) {rest[:3]}-{rest[3:5]}-{rest[5:]}"
 
-def default_state():
-    return {'money': 0, 'btc': 0, 'safe': [], 'fav': [], 'phones': [],
-            'up': {'auto': 0, 'luck': 0, 'asell': 0},
-            'stats': {'spins': 0, 'earned': 0, 'best': 0, 'rar': [0, 0, 0, 0, 0, 0]},
-            'tasks': {'day': '', 'done': []},
-            'cal': {'claimed': ''},
-            'alb': {}, 'ach': [], 'theme': 0}
+def longest_seq(s, step):
+    best = cur = 1
+    for i in range(1, len(s)):
+        if ord(s[i]) - ord(s[i - 1]) == step:
+            cur += 1
+            best = max(best, cur)
+        else:
+            cur = 1
+    return best
 
-def verify_init_data(init_data):
-    if not init_data or not TOKEN:
-        return None
-    try:
-        pairs = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-        h = pairs.pop('hash', '')
-        if not h:
-            return None
-        dcs = '\n'.join(k + '=' + pairs[k] for k in sorted(pairs))
-        secret = hmac.new(b'WebAppData', TOKEN.encode(), hashlib.sha256).digest()
-        calc = hmac.new(secret, dcs.encode(), hashlib.sha256).hexdigest()
-        if calc != h:
-            return None
-        user = json.loads(pairs.get('user', '{}'))
-        if not user.get('id'):
-            return None
-        return user
-    except Exception:
-        return None
+def rarity_of(price):
+    for t, name in RARITY:
+        if price >= t:
+            return name
 
-class H(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
-    def log_message(self, *a):
-        pass
+def analyze(code, rest):
+    tags, bonus = [], 0
+    def add(p, t):
+        nonlocal bonus
+        bonus += p
+        tags.append(t)
 
-    def _send(self, code, body=b'', ctype='text/html; charset=utf-8'):
-        self.send_response(code)
-        self.send_header('Content-Type', ctype)
-        self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except Exception:
-            pass
-
-    def do_GET(self):
-        try:
-            path = urllib.parse.urlparse(self.path).path
-            if path in ('/', '/index.html'):
-                p = os.path.join(STATIC, 'index.html')
-            elif path.startswith('/static/'):
-                rel = path[len('/static/'):]
-                p = os.path.normpath(os.path.join(STATIC, rel))
-                if not p.startswith(STATIC):
-                    return self._send(404, b'404')
-            elif path == '/api/rating':
-                with LOCK:
-                    users = load_users()
-                top = sorted(users.values(), key=lambda x: x.get('money', 0), reverse=True)[:50]
-                out = [{'name': u.get('name', 'Игрок'), 'money': u.get('money', 0)} for u in top]
-                return self._send(200, json.dumps(out, ensure_ascii=False).encode(), 'application/json')
-            elif path == '/ping':
-                return self._send(200, b'OK', 'text/plain')
+    max_run = cur = 1
+    for i in range(1, len(rest)):
+        if rest[i] == rest[i - 1]:
+            cur += 1
+            max_run = max(max_run, cur)
+        else:
+            cur = 1
+    if len(set(code + rest)) == 1:
+        add(6000, "Все цифры номера одинаковые")
+    elif max_run == 7:
+        add(4000, "Семь одинаковых")
+    elif max_run == 6:
+        add(1500, "Шесть одинаковых")
+    elif max_run == 5:
+        add(600, "Пять одинаковых")
+    elif max_run == 4:
+        add(250, "Четыре одинаковых")
+    if max_run == 3:
+        tail = rest[-3:]
+        if tail[0] == tail[1] == tail[2]:
+            if tail in GOLD_TRIPLE:
+                add(250, f"Блатная тройка {tail}")
+            elif tail in OK_TRIPLE:
+                add(120, f"Круглая тройка {tail}")
             else:
-                p = os.path.join(STATIC, path.lstrip('/'))
-            if os.path.isfile(p):
-                with open(p, 'rb') as f:
-                    data = f.read()
-                if p.endswith('.html'):
-                    ctype = 'text/html; charset=utf-8'
-                elif p.endswith('.css'):
-                    ctype = 'text/css'
-                elif p.endswith('.js'):
-                    ctype = 'application/javascript'
-                elif p.endswith('.png'):
-                    ctype = 'image/png'
-                elif p.endswith('.jpg') or p.endswith('.jpeg'):
-                    ctype = 'image/jpeg'
-                else:
-                    ctype = 'application/octet-stream'
-                self._send(200, data, ctype)
-            else:
-                self._send(404, b'404 page not found')
-        except Exception:
-            crash('GET error:\n' + traceback.format_exc())
-            try:
-                self._send(500, b'server error')
-            except Exception:
-                pass
+                add(80, f"Тройка {tail}")
 
-    def do_POST(self):
-        try:
-            try:
-                n = int(self.headers.get('Content-Length') or 0)
-            except Exception:
-                n = 0
-            raw = self.rfile.read(n) if n > 0 else b'{}'
-            try:
-                req = json.loads(raw.decode('utf-8'))
-            except Exception:
-                req = {}
-            path = urllib.parse.urlparse(self.path).path
+    if re.fullmatch(r"(\d)\1(\d)\2(\d)\3", rest):
+        add(150, "Три пары")
+    elif re.fullmatch(r"(\d)\1(\d)\2", rest[-4:]):
+        add(60, "Две пары на конце")
+    if rest[4] == rest[6]:
+        add(40, "Зеркальный хвост")
+    if rest == rest[::-1]:
+        add(250, "Палиндром")
+    if re.fullmatch(r"(\d)(\d)(\d)\1\2\3", rest[-6:]):
+        add(180, "Повтор 3+3")
 
-            if path == '/api/init':
-                user = verify_init_data(req.get('initData', ''))
-                if user:
-                    uid = str(user.get('id'))
-                    name = user.get('first_name') or 'Игрок'
-                    with LOCK:
-                        users = load_users()
-                        st = users.get(uid)
-                        if not isinstance(st, dict) or 'money' not in st:
-                            st = default_state()
-                            users[uid] = st
-                            save_users(users)
-                    resp = {'ok': True, 'guest': False, 'user': {'id': uid, 'name': name}, 'state': st}
-                    return self._send(200, json.dumps(resp, ensure_ascii=False).encode(), 'application/json')
-                resp = {'ok': True, 'guest': True, 'user': {'id': 'guest', 'name': 'Гость'}, 'state': None}
-                return self._send(200, json.dumps(resp, ensure_ascii=False).encode(), 'application/json')
+    up, down = longest_seq(rest, 1), longest_seq(rest, -1)
+    pts = {3: 60, 4: 120, 5: 300, 6: 700, 7: 1200}
+    if pts.get(up):
+        add(pts[up], f"Возрастающая серия из {up} цифр")
+    if pts.get(down):
+        add(pts[down], f"Убывающая серия из {down} цифр")
 
-            if path == '/api/save':
-                user = verify_init_data(req.get('initData', ''))
-                if not user:
-                    return self._send(200, json.dumps({'ok': False, 'guest': True}).encode(), 'application/json')
-                uid = str(user.get('id'))
-                st = req.get('state') or {}
-                st['name'] = user.get('first_name') or 'Игрок'
-                st['money'] = max(0, int(st.get('money', 0) or 0))
-                with LOCK:
-                    users = load_users()
-                    users[uid] = st
-                    save_users(users)
-                return self._send(200, b'{"ok":true}', 'application/json')
+    if rest.endswith("000"):
+        add(150, "Круглый номер")
+    elif rest.endswith("00"):
+        add(40, "Полукруглый номер")
+    if code in CITY_CODES:
+        add(250, f"Городской код {code}")
+    elif code in GOLD_CODES:
+        add(150, f"Золотой код {code}")
 
-            return self._send(404, b'404 page not found')
-        except Exception:
-            crash('POST error:\n' + traceback.format_exc())
-            try:
-                self._send(500, b'server error')
-            except Exception:
-                pass
+    return 100 + bonus, tags
 
-def tg_api(method, params):
-    data = json.dumps(params).encode()
-    req = urllib.request.Request(
-        'https://api.telegram.org/bot' + TOKEN + '/' + method,
-        data=data, headers={'Content-Type': 'application/json'})
-    with urllib.request.urlopen(req, timeout=40) as r:
-        return json.load(r)
-
-def poll_loop():
-    offset = 0
-    me = None
-    while True:
-        try:
-            me = tg_api('getMe', {})
-            log('Бот запущен: @' + me['result']['username'])
-            break
-        except Exception as e:
-            crash('getMe: ' + repr(e))
-            log('Не удалось подключиться к Telegram, повтор через 5 с: ' + repr(e))
-            time.sleep(5)
-    while True:
-        try:
-            r = tg_api('getUpdates', {'offset': offset, 'timeout': 30})
-            for u in r.get('result', []):
-                offset = max(offset, u['update_id'] + 1)
-                msg = u.get('message') or {}
-                chat_id = (msg.get('chat') or {}).get('id')
-                if chat_id:
-                    btn = {'inline_keyboard': [[{'text': '🎰 Открыть игру', 'web_app': {'url': WEBAPP_URL}}]]}
-                    try:
-                        tg_api('sendMessage', {'chat_id': chat_id,
-                                               'text': 'Нажми кнопку, чтобы открыть игру 👇',
-                                               'reply_markup': btn,
-                                               'disable_web_page_preview': True})
-                    except Exception:
-                        crash('sendMessage:\n' + traceback.format_exc())
-        except Exception:
-            crash('polling:\n' + traceback.format_exc())
-            time.sleep(5)
-
-def main():
-    log('Веб-сервер запущен на порту ' + str(PORT))
-    log('Ссылка на игру: ' + (WEBAPP_URL or '(не задана в .env)'))
-    srv = ThreadingHTTPServer(('0.0.0.0', PORT), H)
-    srv.daemon_threads = True
-    if TOKEN:
-        threading.Thread(target=poll_loop, daemon=True).start()
+def roll_number():
+    r = random.random()
+    if r < 0.03:
+        code = random.choice(CITY_CODES)
+    elif r < 0.10:
+        code = random.choice(list(GOLD_CODES))
     else:
-        log('BOT_TOKEN не задан — работает только веб-сервер')
-    srv.serve_forever()
+        code = random.choice(CODES)
+    rest = "".join(random.choices("0123456789", k=7))
+    if random.random() < 0.12:
+        d = random.choice("0123456789")
+        rest = rest[:4] + d * 3
+    return code, rest
 
-if __name__ == '__main__':
-    try:
-        main()
-    except Exception:
-        crash('FATAL:\n' + traceback.format_exc())
-        print(traceback.format_exc(), flush=True)
-        sys.exit(1)
+def do_spin(user):
+    if user["coins"] < SPIN_COST:
+        return None
+    user["coins"] -= SPIN_COST
+    user["rolls"] += 1
+    code, rest = roll_number()
+    price, tags = analyze(code, rest)
+    return {"num": code + rest, "fmt": fmt(code, rest), "code": code,
+            "rest": rest, "price": price, "tags": tags, "rar": rarity_of(price)}
+
+# ---------- мини-приложение ----------
+INDEX = Path(__file__).parent / "index.html"
+
+async def serve_index(request):
+    if not INDEX.exists():
+        return web.Response(text="index.html не найден рядом с bot.py", status=500)
+    return web.FileResponse(INDEX)
+
+async def start_webserver():
+    app = web.Application()
+    app.router.add_get("/", serve_index)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", PORT)
+    await site.start()
+
+# ---------- клавиатуры ----------
+def webapp_menu():
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🎰 Играть в мини-приложении", web_app=WebAppInfo(url=WEBAPP_URL))
+    kb.button(text="💬 Играть в чате", callback_data="spin")
+    kb.button(text="🎁 Бонус", callback_data="daily")
+    kb.adjust(1)
+    return kb.as_markup()
+
+# ---------- хендлеры чата ----------
+dp = Dispatcher()
+
+@dp.message(CommandStart())
+async def start(m: Message):
+    await m.answer(
+        "📞 <b>Генератор номеров: Телефоны</b>\n"
+        "Крути случайные номера, лови блатные тройки 777 и 999, золотые коды, "
+        "зеркала и палиндромы — собирай коллекцию и продавай.\n\n"
+        "Крутка стоит 250 монет, ежедневный бонус — 300.",
+        reply_markup=webapp_menu())
+
+@dp.callback_query(F.data == "spin")
+async def spin_cb(q: CallbackQuery):
+    await q.answer()
+    db = load_db()
+    user = get_user(db, q.message.chat.id)
+    item = do_spin(user)
+    if item is None:
+        await q.bot.send_message(q.message.chat.id,
+            "Не хватает монет! Возьми /daily или продай что-нибудь: /sell <номер>")
+        return
+    save_db(db)
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🔁 Крутить ещё ({SPIN_COST})", callback_data="spin")
+    kb.button(text="📜 Коллекция", callback_data="coll")
+    kb.adjust(2)
+    lines = [f"<b>{item['fmt']}</b>", f"{item['rar']} · цена {item['price']} монет"]
+    if item["tags"]:
+        lines.append("Красота: " + ", ".join(item["tags"]))
+    lines.append(f"Баланс: {user['coins']} монет")
+    await q.bot.send_message(q.message.chat.id, "\n".join(lines),
+                             reply_markup=kb.as_markup(), parse_mode="HTML")
+
+@dp.callback_query(F.data == "coll")
+async def coll_cb(q: CallbackQuery):
+    await q.answer()
+    db = load_db()
+    user = get_user(db, q.message.chat.id)
+    await q.message.answer(collection_text(user), parse_mode="HTML")
+
+@dp.callback_query(F.data == "daily")
+async def daily_cb(q: CallbackQuery):
+    await q.answer()
+    db = load_db()
+    user = get_user(db, q.message.chat.id)
+    today = date.today().isoformat()
+    if user["last_daily"] == today:
+        await q.bot.send_message(q.message.chat.id, "Бонус уже получен. Заходи завтра!")
+        return
+    user["coins"] += DAILY_BONUS
+    user["last_daily"] = today
+    save_db(db)
+    await q.bot.send_message(q.message.chat.id,
+        f"🎁 Ежедневный бонус: +{DAILY_BONUS} монет. Баланс: {user['coins']}")
+
+@dp.message(Command("roll"))
+async def roll_cmd(m: Message):
+    db = load_db()
+    user = get_user(db, m.from_user.id)
+    item = do_spin(user)
+    if item is None:
+        await m.answer("Не хватает монет! Возьми /daily или продай что-нибудь: /sell <номер>")
+        return
+    save_db(db)
+    lines = [f"<b>{item['fmt']}</b>", f"{item['rar']} · цена {item['price']} монет"]
+    if item["tags"]:
+        lines.append("Красота: " + ", ".join(item["tags"]))
+    lines.append(f"Баланс: {user['coins']} монет")
+    await m.answer("\n".join(lines), parse_mode="HTML")
+
+def collection_text(user):
+    items = sorted(user["collection"], key=lambda x: -x["price"])[:15]
+    total = sum(i["price"] for i in user["collection"])
+    if not items:
+        return f"Коллекция пуста. Крути: /roll\nБаланс: {user['coins']} монет"
+    lines = ["📜 <b>Топ коллекции:</b>"]
+    for i in items:
+        lines.append(f"• {i['fmt']} — {i['rar']}, {i['price']} монет")
+    lines.append(f"\nВсего номеров: {len(user['collection'])}, стоимость: {total} монет")
+    return "\n".join(lines)
+
+@dp.message(Command("collection"))
+async def coll_cmd(m: Message):
+    db = load_db()
+    user = get_user(db, m.from_user.id)
+    await m.answer(collection_text(user), parse_mode="HTML")
+
+@dp.message(Command("sell"))
+async def sell_cmd(m: Message):
+    arg = "".join(ch for ch in (m.text or "") if ch.isdigit())
+    if not arg:
+        await m.answer("Напиши номер: /sell 9167777777 (10 цифр без +7)")
+        return
+    db = load_db()
+    user = get_user(db, m.from_user.id)
+    for i, item in enumerate(user["collection"]):
+        if item["num"] == arg:
+            user["collection"].pop(i)
+            user["coins"] += item["price"]
+            save_db(db)
+            await m.answer(f"Продал {item['fmt']} за {item['price']} монет. Баланс: {user['coins']}")
+            return
+    await m.answer("Такого номера нет в коллекции.")
+
+@dp.message(Command("daily"))
+async def daily_cmd(m: Message):
+    db = load_db()
+    user = get_user(db, m.from_user.id)
+    today = date.today().isoformat()
+    if user["last_daily"] == today:
+        await m.answer("Бонус уже получен. Заходи завтра!")
+        return
+    user["coins"] += DAILY_BONUS
+    user["last_daily"] = today
+    save_db(db)
+    await m.answer(f"🎁 Ежедневный бонус: +{DAILY_BONUS} монет. Баланс: {user['coins']}")
+
+@dp.message(Command("profile"))
+async def profile_cmd(m: Message):
+    db = load_db()
+    user = get_user(db, m.from_user.id)
+    total = sum(i["price"] for i in user["collection"])
+    await m.answer(f"👤 Профиль\nБаланс: {user['coins']} монет\nКруток: {user['rolls']}\n"
+                   f"Коллекция: {len(user['collection'])} номеров на {total} монет")
+
+async def main():
+    await start_webserver()
+    print(f"Мини-приложение: http://0.0.0.0:{PORT}/  (публично — только через HTTPS-домен)")
+    bot = Bot(BOT_TOKEN)
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
